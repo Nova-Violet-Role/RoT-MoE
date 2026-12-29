@@ -262,7 +262,7 @@ jobs:
                 '  case "$1" in',
                 '    -Z1) mode=list; shift ;;',
                 '    -p) mode=pipe; shift ;;',
-                '    -q) quiet=1; shift ;;',
+                '    -q|-qq) quiet=1; shift ;;',
                 '    -o) shift ;;',
                 '    -d) dest="$2"; shift 2 ;;',
                 '    -x) shift; while [ $# -gt 0 ]; do excludes="$excludes $1"; shift; done ;;',
@@ -274,23 +274,47 @@ jobs:
                 '# 7z is a native Windows binary: hand it Windows paths, not MSYS ones.',
                 'winpath() { if command -v cygpath >/dev/null 2>&1; then cygpath -w "$1"; else printf "%s" "$1"; fi; }',
                 'archive_w=$(winpath "$archive")',
+                '# MEASURED 2026-12-29, CI run 52529113896: the first pipe mode',
+                '# handed 7z only an exclude switch and no include pattern, and',
+                '# 7z extracted nothing ("No files to process"); -bso1 also put',
+                '# the 7z banner into the streamed bytes, which byte-compare',
+                '# consumers (bonus-archive.sh) would read as content. So pipe',
+                '# mode delegates NO filtering to 7z pattern matching: list the',
+                '# entries, extract once to a temp dir, cat the selected files.',
+                'list_entries() {',
+                '  out=$(7z l -slt -bso1 -bsp0 -- "$archive_w" 2>/dev/null) || { echo "unzip-shim: archive unreadable: $archive" >&2; exit 1; }',
+                '  printf "%s\n" "$out" | awk ''',
+                '    /^Path = / { p=substr($0,8); if (seen) { path=p } else { seen=1; path="" } folder=0; next }',
+                '    /^Folder = / { if ($3 == "+") folder=1; next }',
+                '    /^Attributes = / { if ($3 ~ /D/) folder=1; next }',
+                '    /^$/ { if (path != "") print path (folder ? "/" : ""); path="" }',
+                '    END { if (path != "") print path (folder ? "/" : "") }''',
+                '}',
                 'case "$mode" in',
                 '  list)',
-                '    out=$(7z l -slt -bso1 -bsp0 -- "$archive_w" 2>/dev/null) || { echo "unzip-shim: archive unreadable: $archive" >&2; exit 1; }',
-                '    printf "%s\n" "$out" | awk ''',
-                '      /^Path = / { p=substr($0,8); if (seen) { path=p } else { seen=1; path="" } folder=0; next }',
-                '      /^Folder = / { if ($3 == "+") folder=1; next }',
-                '      /^Attributes = / { if ($3 ~ /D/) folder=1; next }',
-                '      /^$/ { if (path != "") print path (folder ? "/" : ""); path="" }',
-                '      END { if (path != "") print path (folder ? "/" : "") }''',
+                '    list_entries',
                 '    ;;',
                 '  pipe)',
-                '    set --',
-                '    for e in $entries; do set -- "$@" "$e"; done',
-                '    for e in $excludes; do set -- "$@" "-x!$e"; done',
-                '    7z e -so -bso1 -bsp0 -- "$archive_w" "$@" 2>/dev/null',
+                '    tmp=$(mktemp -d) || exit 1',
+                '    trap "rm -rf \"$tmp\"" EXIT',
+                '    list_entries > "$tmp/.entries"',
+                '    7z x -y -bso0 -bsp0 -o"$(winpath "$tmp/x")" -- "$archive_w" >/dev/null 2>&1 || { echo "unzip-shim: extract failed: $archive" >&2; exit 1; }',
+                '    rc=0',
+                '    while IFS= read -r entry; do',
+                '      [ -n "$entry" ] || continue',
+                '      case "$entry" in */) continue ;; esac',
+                '      if [ -n "$entries" ]; then',
+                '        keep=0; for e in $entries; do [ "$e" = "$entry" ] && keep=1; done',
+                '        [ "$keep" -eq 1 ] || continue',
+                '      fi',
+                '      skip=0; for e in $excludes; do [ "$e" = "$entry" ] && skip=1; done',
+                '      [ "$skip" -eq 1 ] && continue',
+                '      if [ -f "$tmp/x/$entry" ]; then cat "$tmp/x/$entry"; else echo "unzip-shim: entry not extracted: $entry" >&2; rc=1; fi',
+                '    done < "$tmp/.entries"',
+                '    exit $rc',
                 '    ;;',
                 '  extract)',
+                '    [ -z "$entries" ] || { echo "unzip-shim: entry args in extract mode are not supported -- refusing" >&2; exit 2; }',
                 '    mkdir -p "$dest" || exit 1',
                 '    dest_w=$(winpath "$dest")',
                 '    if [ "$quiet" -eq 1 ]; then',
@@ -326,8 +350,12 @@ jobs:
           New-Item -ItemType Directory -Force -Path $uprobes | Out-Null
           "alpha-probe" | Out-File (Join-Path $uprobes "a.txt")
           "beta-probe" | Out-File (Join-Path $uprobes "b.txt")
+          # A nested entry too: no-local-paths.sh excludes by full path
+          # (checker/no-local-paths.sh), so -x with a slash must be proven.
+          New-Item -ItemType Directory -Force -Path (Join-Path $uprobes "sub") | Out-Null
+          "gamma-probe" | Out-File (Join-Path $uprobes "sub\c.txt")
           $uprobesBash = $uprobes -replace '\\','/'
-          bash -c "cd '$uprobesBash' && zip -q probe.zip a.txt b.txt"
+          bash -c "cd '$uprobesBash' && zip -q -r probe.zip a.txt b.txt sub"
           if (-not (Test-Path (Join-Path $uprobes "probe.zip"))) {
             Write-Error "unzip probe archive was not produced -- cannot prove unzip"; exit 1
           }
@@ -335,9 +363,13 @@ jobs:
           if (($listed -join "`n") -notmatch "(?m)^a\.txt\r?$" -or ($listed -join "`n") -notmatch "(?m)^b\.txt\r?$") {
             Write-Error "unzip -Z1 did not list the probe entries: $listed"; exit 1
           }
-          $piped = bash -c "cd '$uprobesBash' && unzip -p probe.zip -x b.txt"
-          if (($piped -join "`n") -notmatch "alpha-probe" -or ($piped -join "`n") -match "beta-probe") {
-            Write-Error "unzip -p with -x did not stream only a.txt: $piped"; exit 1
+          $piped = bash -c "cd '$uprobesBash' && unzip -p probe.zip -x b.txt sub/c.txt"
+          if (($piped -join "`n") -notmatch "alpha-probe" -or ($piped -join "`n") -match "beta-probe|gamma-probe|7-Zip") {
+            Write-Error "unzip -p with -x did not stream only a.txt, banner-free: $piped"; exit 1
+          }
+          $one = bash -c "cd '$uprobesBash' && unzip -p probe.zip sub/c.txt"
+          if (($one -join "`n") -notmatch "gamma-probe" -or ($one -join "`n") -match "alpha-probe|7-Zip") {
+            Write-Error "unzip -p of one nested entry did not stream only it: $one"; exit 1
           }
           bash -c "cd '$uprobesBash' && unzip -q probe.zip -d out"
           if (-not (Test-Path (Join-Path $uprobes "out\a.txt"))) {
