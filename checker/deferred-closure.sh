@@ -161,9 +161,18 @@ if [ "$CONC" != "success" ]; then
 fi
 
 # --- 2. the log archive -------------------------------------------------------
-curl -sSL -H "Authorization: Bearer $TOK" "$API/actions/runs/$RID/logs" -o "$WORK/logs.zip" 2>/dev/null
-if [ ! -s "$WORK/logs.zip" ]; then
-  skip "the log archive for run $RID could not be downloaded (it expires after 90 days)"
+# MEASURED 2026-12-29, ci2 run 52518564396: the newest completed main run
+# was from 2026-08-30, its log archive had expired, and this download wrote
+# the API's error JSON into logs.zip. The file was non-empty, so the SKIP
+# below never fired; unzip then "failed to extract" a JSON error body and
+# the gate reported 8 FAILs about missing needles. An expired archive is
+# the SKIP this header promises (exit 3), never a failure of the tree -- so
+# read the HTTP status, and only a 200 is an archive at all.
+code=$(curl -sSL -w '%{http_code}' -H "Authorization: Bearer $TOK" "$API/actions/runs/$RID/logs" -o "$WORK/logs.zip" 2>/dev/null) || code=000
+if [ "$code" != "200" ] || [ ! -s "$WORK/logs.zip" ]; then
+  skip "the log archive for run $RID could not be downloaded (HTTP $code; archives expire after 90 days)"
+  echo "  NOTE  SKIP IS NOT A PASS. The deferred steps remain unverified from here."
+  printf '\n== deferred closure: %d passed, %d failed (INCOMPLETE)\n' "$PASS" "$FAIL"
   exit 3
 fi
 mkdir -p "$WORK/x"
