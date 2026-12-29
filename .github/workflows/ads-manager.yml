@@ -30,7 +30,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read   # this job reports drift, it never commits -- see the PROMO step
 
 concurrency:
   group: ads-manager
@@ -366,7 +366,7 @@ jobs:
           # It now runs the REAL audit loop over a README whose per-module count is wrong
           # by one, and requires it to refuse. If the audit ever stops detecting drift,
           # this step fails.
-          sed 's/(35 theorems)/(34 theorems)/' README.md > /tmp/fake-readme.md
+          sed 's/(35 theorems)/(34 theorems)/' docs/modules.md > /tmp/fake-readme.md
           # Assert the mutation LANDED. A patch that silently fails to apply would leave
           # this control passing against an unmodified file -- the exact way a mutation
           # harness lies in the reassuring direction.
@@ -400,8 +400,8 @@ jobs:
           # inferred from arithmetic this control would pass and prove nothing.
           # That blindness is not a guess: `lean/Proofs/RotReadmeTable.lean`,
           # the_sum_is_blind_to_an_omitted_module_with_no_theorems, decides it.
-          grep -v 'lean/Proofs/RotVacuity\.lean' README.md > /tmp/uncovered-readme.md
-          before=$(grep -c 'lean/Proofs/RotVacuity\.lean' README.md || true)
+          grep -v 'lean/Proofs/RotVacuity\.lean' docs/modules.md > /tmp/uncovered-readme.md
+          before=$(grep -c 'lean/Proofs/RotVacuity\.lean' docs/modules.md || true)
           after=$(grep -c 'lean/Proofs/RotVacuity\.lean' /tmp/uncovered-readme.md || true)
           if [ "$before" -eq 0 ] || [ "$after" -ne 0 ]; then
             echo "::error::coverage control did not apply (before=$before after=$after) -- it proves nothing"; exit 1
@@ -436,6 +436,13 @@ jobs:
       - name: Fail if PROMO.md has drifted (never commit it)
         run: |
           set -uo pipefail
+          # An untracked PROMO.md shows no diff, so this step used to pass
+          # vacuously while the file was absent from the repo entirely.
+          # Require it to be tracked before trusting the diff.
+          if ! git ls-files --error-unmatch PROMO.md > /dev/null 2>&1; then
+            echo "::error::PROMO.md is not tracked -- the drift check would be vacuous. Commit the generated file."
+            exit 1
+          fi
           if git diff --quiet -- PROMO.md; then
             echo "copy unchanged -- nothing to commit, and nothing to fake"
             exit 0
