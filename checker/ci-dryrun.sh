@@ -404,7 +404,7 @@ fi
 DECLARED_DEFERRALS="install comma-decimal locales :: needs root on a disposable machine
 provide a bound (gtimeout/timeout must exist on every runner) :: uses runner-provided variables
 plugin root consistency (declared roots exist and agree) :: uses runner-provided variables
-provide zip (Git Bash on Windows ships unzip only) :: pwsh absent
+provide zip and unzip (neither is on PATH on the Windows runner) :: pwsh absent
 tty guard -- pty refusal where a pty exists, non-blocking everywhere :: needs a real pty
 install elan (toolchain pinned by lean/lean-toolchain) :: would DOWNLOAD a toolchain or mathlib
 toolchain (read, never assumed) :: would DOWNLOAD a toolchain or mathlib
